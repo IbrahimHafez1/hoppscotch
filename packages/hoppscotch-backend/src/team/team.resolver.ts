@@ -9,7 +9,9 @@ import {
   Int,
   Subscription,
   ID,
+  Context,
 } from '@nestjs/graphql';
+import { BatchLoader, getContextLoaders } from 'src/common/batch-loader';
 import { TeamService } from './team.service';
 import { GqlAuthGuard } from '../guards/gql-auth.guard';
 import { GqlUser } from '../decorators/gql-user.decorator';
@@ -27,14 +29,56 @@ import { GqlAdminGuard } from 'src/admin/guards/gql-admin.guard';
 import { UserService } from 'src/user/user.service';
 import { USER_NOT_FOUND } from 'src/errors';
 
+type TeamFieldLoaders = {
+  membersFirstPage: BatchLoader<string, TeamMember[]>;
+  teamMembers: BatchLoader<string, TeamMember[]>;
+  myRole: BatchLoader<
+    { teamID: string; userUid: string },
+    TeamAccessRole | null,
+    string
+  >;
+  roleCounts: BatchLoader<string, Record<TeamAccessRole, number>>;
+};
+
 @UseGuards(GqlThrottlerGuard)
 @Resolver(() => Team)
 export class TeamResolver {
+  private readonly loadersByContext = new WeakMap<object, TeamFieldLoaders>();
+
   constructor(
     private readonly teamService: TeamService,
     private readonly pubsub: PubSubService,
     private readonly userService: UserService,
   ) {}
+
+  private getLoaders(ctx?: unknown): TeamFieldLoaders {
+    return getContextLoaders(this.loadersByContext, ctx, () => ({
+      membersFirstPage: new BatchLoader(
+        (teamIDs) => this.teamService.getTeamMembersBatch(teamIDs, 10),
+        (teamID) => teamID,
+        () => [],
+      ),
+      teamMembers: new BatchLoader(
+        (teamIDs) => this.teamService.getTeamMembersBatch(teamIDs),
+        (teamID) => teamID,
+        () => [],
+      ),
+      myRole: new BatchLoader(
+        (keys) => this.teamService.getRolesOfUserInTeams(keys),
+        (key) => `${key.teamID}:${key.userUid}`,
+        () => null,
+      ),
+      roleCounts: new BatchLoader(
+        (teamIDs) => this.teamService.getRoleCountsForTeams(teamIDs),
+        (teamID) => teamID,
+        () => ({
+          [TeamAccessRole.OWNER]: 0,
+          [TeamAccessRole.EDITOR]: 0,
+          [TeamAccessRole.VIEWER]: 0,
+        }),
+      ),
+    }));
+  }
 
   // Field Resolvers
   // TODO: Deprecate this
@@ -52,16 +96,23 @@ export class TeamResolver {
       nullable: true,
     })
     cursor?: string,
+    @Context() ctx?: unknown,
   ): Promise<TeamMember[]> {
-    return this.teamService.getMembersOfTeam(team.id, cursor ?? null);
+    if (cursor) {
+      return this.teamService.getMembersOfTeam(team.id, cursor);
+    }
+    return this.getLoaders(ctx).membersFirstPage.load(team.id);
   }
 
   @ResolveField(() => [TeamMember], {
     description: 'Returns the list of members of a team',
     complexity: 10,
   })
-  teamMembers(@Parent() team: Team): Promise<TeamMember[]> {
-    return this.teamService.getTeamMembers(team.id);
+  teamMembers(
+    @Parent() team: Team,
+    @Context() ctx?: unknown,
+  ): Promise<TeamMember[]> {
+    return this.getLoaders(ctx).teamMembers.load(team.id);
   }
 
   @ResolveField(() => TeamAccessRole, {
@@ -72,38 +123,45 @@ export class TeamResolver {
   myRole(
     @Parent() team: Team,
     @GqlUser() user: AuthUser,
+    @Context() ctx?: unknown,
   ): Promise<TeamAccessRole | null> {
-    return this.teamService.getRoleOfUserInTeam(team.id, user.uid);
+    return this.getLoaders(ctx).myRole.load({
+      teamID: team.id,
+      userUid: user.uid,
+    });
   }
 
   @ResolveField(() => Int, {
     description: 'The number of users with the OWNER role in the team',
   })
-  ownersCount(@Parent() team: Team): Promise<number> {
-    return this.teamService.getCountOfUsersWithRoleInTeam(
-      team.id,
-      TeamAccessRole.OWNER,
-    );
+  async ownersCount(
+    @Parent() team: Team,
+    @Context() ctx?: unknown,
+  ): Promise<number> {
+    const counts = await this.getLoaders(ctx).roleCounts.load(team.id);
+    return counts[TeamAccessRole.OWNER];
   }
 
   @ResolveField(() => Int, {
     description: 'The number of users with the EDITOR role in the team',
   })
-  editorsCount(@Parent() team: Team): Promise<number> {
-    return this.teamService.getCountOfUsersWithRoleInTeam(
-      team.id,
-      TeamAccessRole.EDITOR,
-    );
+  async editorsCount(
+    @Parent() team: Team,
+    @Context() ctx?: unknown,
+  ): Promise<number> {
+    const counts = await this.getLoaders(ctx).roleCounts.load(team.id);
+    return counts[TeamAccessRole.EDITOR];
   }
 
   @ResolveField(() => Int, {
     description: 'The number of users with the VIEWER role in the team',
   })
-  viewersCount(@Parent() team: Team): Promise<number> {
-    return this.teamService.getCountOfUsersWithRoleInTeam(
-      team.id,
-      TeamAccessRole.VIEWER,
-    );
+  async viewersCount(
+    @Parent() team: Team,
+    @Context() ctx?: unknown,
+  ): Promise<number> {
+    const counts = await this.getLoaders(ctx).roleCounts.load(team.id);
+    return counts[TeamAccessRole.VIEWER];
   }
 
   // Query

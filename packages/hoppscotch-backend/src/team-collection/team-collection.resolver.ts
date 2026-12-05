@@ -7,7 +7,10 @@ import {
   Mutation,
   Subscription,
   ID,
+  Context,
 } from '@nestjs/graphql';
+import { BatchLoader, getContextLoaders } from 'src/common/batch-loader';
+import { TEAM_INVALID_COLL_ID } from 'src/errors';
 import { CollectionReorderData, TeamCollection } from './team-collection.model';
 import { Team, TeamAccessRole } from '../team/team.model';
 import { TeamCollectionService } from './team-collection.service';
@@ -32,23 +35,58 @@ import { throwErr } from 'src/utils';
 import { GqlThrottlerGuard } from 'src/guards/gql-throttler.guard';
 import { SkipThrottle } from '@nestjs/throttler';
 
+type TeamCollectionFieldLoaders = {
+  team: BatchLoader<string, E.Left<string> | E.Right<Team>>;
+  parent: BatchLoader<string, TeamCollection | null>;
+  children: BatchLoader<
+    { collectionID: string; take: number },
+    TeamCollection[],
+    string
+  >;
+};
+
 @UseGuards(GqlThrottlerGuard)
 @Resolver(() => TeamCollection)
 export class TeamCollectionResolver {
+  private readonly loadersByContext = new WeakMap<
+    object,
+    TeamCollectionFieldLoaders
+  >();
+
   constructor(
     private readonly teamCollectionService: TeamCollectionService,
     private readonly pubsub: PubSubService,
   ) {}
+
+  private getLoaders(ctx?: unknown): TeamCollectionFieldLoaders {
+    return getContextLoaders(this.loadersByContext, ctx, () => ({
+      team: new BatchLoader(
+        (collectionIDs) =>
+          this.teamCollectionService.getTeamsOfCollections(collectionIDs),
+        (collectionID) => collectionID,
+        () => E.left(TEAM_INVALID_COLL_ID),
+      ),
+      parent: new BatchLoader(
+        (collectionIDs) =>
+          this.teamCollectionService.getParentsOfCollections(collectionIDs),
+        (collectionID) => collectionID,
+        () => null,
+      ),
+      children: new BatchLoader(
+        (keys) => this.teamCollectionService.getChildrenOfCollections(keys),
+        (key) => `${key.collectionID}:${key.take}`,
+        () => [],
+      ),
+    }));
+  }
 
   // Field resolvers
   @ResolveField(() => Team, {
     description: 'Team the collection belongs to',
     complexity: 5,
   })
-  async team(@Parent() collection: TeamCollection) {
-    const team = await this.teamCollectionService.getTeamOfCollection(
-      collection.id,
-    );
+  async team(@Parent() collection: TeamCollection, @Context() ctx?: unknown) {
+    const team = await this.getLoaders(ctx).team.load(collection.id);
     if (E.isLeft(team)) throwErr(team.left);
     return team.right;
   }
@@ -58,8 +96,8 @@ export class TeamCollectionResolver {
     nullable: true,
     complexity: 3,
   })
-  async parent(@Parent() collection: TeamCollection) {
-    return this.teamCollectionService.getParentOfCollection(collection.id);
+  async parent(@Parent() collection: TeamCollection, @Context() ctx?: unknown) {
+    return this.getLoaders(ctx).parent.load(collection.id);
   }
 
   @ResolveField(() => [TeamCollection], {
@@ -69,12 +107,19 @@ export class TeamCollectionResolver {
   async children(
     @Parent() collection: TeamCollection,
     @Args() args: PaginationArgs,
+    @Context() ctx?: unknown,
   ) {
-    return this.teamCollectionService.getChildrenOfCollection(
-      collection.id,
-      args.cursor,
-      args.take,
-    );
+    if (args.cursor) {
+      return this.teamCollectionService.getChildrenOfCollection(
+        collection.id,
+        args.cursor,
+        args.take,
+      );
+    }
+    return this.getLoaders(ctx).children.load({
+      collectionID: collection.id,
+      take: args.take,
+    });
   }
 
   // Queries

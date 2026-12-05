@@ -63,6 +63,40 @@ export class TeamService implements UserDataHandler, OnModuleInit {
     });
   }
 
+  async getRoleCountsForTeams(
+    teamIDs: string[],
+  ): Promise<Map<string, Record<TeamAccessRole, number>>> {
+    const countsByTeam = new Map<string, Record<TeamAccessRole, number>>();
+    if (teamIDs.length === 0) return countsByTeam;
+
+    for (const teamID of teamIDs) {
+      countsByTeam.set(teamID, {
+        [TeamAccessRole.OWNER]: 0,
+        [TeamAccessRole.EDITOR]: 0,
+        [TeamAccessRole.VIEWER]: 0,
+      });
+    }
+
+    const grouped = await this.prisma.teamMember.groupBy({
+      by: ['teamID', 'role'],
+      where: {
+        teamID: { in: teamIDs },
+      },
+      _count: {
+        _all: true,
+      },
+    });
+
+    for (const row of grouped) {
+      const counts = countsByTeam.get(row.teamID);
+      if (counts) {
+        counts[TeamAccessRole[row.role]] = row._count._all;
+      }
+    }
+
+    return countsByTeam;
+  }
+
   async addMemberToTeamWithEmail(
     teamID: string,
     email: string,
@@ -381,6 +415,39 @@ export class TeamService implements UserDataHandler, OnModuleInit {
     return teamMember ? teamMember.role : null;
   }
 
+  async getRolesOfUserInTeams(
+    keys: Array<{ teamID: string; userUid: string }>,
+  ): Promise<Map<string, TeamAccessRole | null>> {
+    const roles = new Map<string, TeamAccessRole | null>();
+    if (keys.length === 0) return roles;
+
+    const firstUserUid = keys[0].userUid;
+    const sameUser = keys.every((k) => k.userUid === firstUserUid);
+
+    const dbMembers = await this.prisma.teamMember.findMany({
+      where: sameUser
+        ? {
+            userUid: firstUserUid,
+            teamID: { in: keys.map((k) => k.teamID) },
+          }
+        : {
+            OR: keys.map((k) => ({
+              teamID: k.teamID,
+              userUid: k.userUid,
+            })),
+          },
+    });
+
+    for (const member of dbMembers) {
+      roles.set(
+        `${member.teamID}:${member.userUid}`,
+        TeamAccessRole[member.role],
+      );
+    }
+
+    return roles;
+  }
+
   isUserSoleOwnerInAnyTeam(uid: string): T.Task<boolean> {
     return async () => {
       // Find all teams where the user is an OWNER
@@ -450,6 +517,67 @@ export class TeamService implements UserDataHandler, OnModuleInit {
     );
 
     return this.filterMismatchedUsers(teamID, members);
+  }
+
+  async getTeamMembersBatch(
+    teamIDs: string[],
+    take?: number,
+  ): Promise<Map<string, TeamMember[]>> {
+    const membersByTeam = new Map<string, TeamMember[]>();
+    if (teamIDs.length === 0) return membersByTeam;
+
+    const dbTeamMembers = await this.prisma.teamMember.findMany({
+      where: {
+        teamID: { in: teamIDs },
+      },
+    });
+
+    const grouped = new Map<string, DbTeamMember[]>();
+    for (const entry of dbTeamMembers) {
+      let list = grouped.get(entry.teamID);
+      if (!list) {
+        list = [];
+        grouped.set(entry.teamID, list);
+      }
+      if (take === undefined || list.length < take) {
+        list.push(entry);
+      }
+    }
+
+    const uniqueUserUids = Array.from(
+      new Set(
+        Array.from(grouped.values()).flatMap((list) =>
+          list.map((entry) => entry.userUid),
+        ),
+      ),
+    );
+
+    const validUserUids = new Set<string>();
+    if (uniqueUserUids.length > 0) {
+      const users = await this.userService.findUsersByIds(uniqueUserUids);
+      for (const user of users) {
+        validUserUids.add(user.uid);
+      }
+    }
+
+    for (const teamID of teamIDs) {
+      const entries = grouped.get(teamID) ?? [];
+      membersByTeam.set(
+        teamID,
+        entries
+          .filter((entry) => validUserUids.has(entry.userUid))
+          .map(
+            (entry) =>
+              <TeamMember>{
+                membershipID: entry.id,
+                userUid: entry.userUid,
+                role: TeamAccessRole[entry.role],
+              },
+          ),
+      );
+    }
+
+    return membersByTeam;
   }
 
   /**

@@ -34,6 +34,7 @@ import * as E from 'fp-ts/Either';
 import * as O from 'fp-ts/Option';
 import {
   Prisma,
+  Team,
   TeamCollection as DBTeamCollection,
   TeamRequest,
 } from 'src/generated/prisma/client';
@@ -321,6 +322,32 @@ export class TeamCollectionService {
   }
 
   /**
+   * Batch-fetch Teams for multiple Collection IDs
+   */
+  async getTeamsOfCollections(
+    collectionIDs: string[],
+  ): Promise<Map<string, E.Left<string> | E.Right<Team>>> {
+    const teamsByCollection = new Map<string, E.Left<string> | E.Right<Team>>();
+    if (collectionIDs.length === 0) return teamsByCollection;
+
+    const collections = await this.prisma.teamCollection.findMany({
+      where: {
+        id: { in: collectionIDs },
+      },
+      select: {
+        id: true,
+        team: true,
+      },
+    });
+
+    for (const collection of collections) {
+      teamsByCollection.set(collection.id, E.right(collection.team));
+    }
+
+    return teamsByCollection;
+  }
+
+  /**
    * Get parent of given Collection ID
    *
    * @param collectionID The collection ID
@@ -338,6 +365,35 @@ export class TeamCollectionService {
     if (!teamCollection) return null;
 
     return !teamCollection.parent ? null : this.cast(teamCollection.parent);
+  }
+
+  /**
+   * Batch-fetch parent TeamCollections for multiple Collection IDs
+   */
+  async getParentsOfCollections(
+    collectionIDs: string[],
+  ): Promise<Map<string, TeamCollection | null>> {
+    const parentsByCollection = new Map<string, TeamCollection | null>();
+    if (collectionIDs.length === 0) return parentsByCollection;
+
+    const collections = await this.prisma.teamCollection.findMany({
+      where: {
+        id: { in: collectionIDs },
+      },
+      select: {
+        id: true,
+        parent: true,
+      },
+    });
+
+    for (const collection of collections) {
+      parentsByCollection.set(
+        collection.id,
+        collection.parent ? this.cast(collection.parent) : null,
+      );
+    }
+
+    return parentsByCollection;
   }
 
   /**
@@ -370,6 +426,44 @@ export class TeamCollectionService {
     );
 
     return childCollections;
+  }
+
+  /**
+   * Batch-fetch first page of child collections for multiple parent Collection IDs
+   */
+  async getChildrenOfCollections(
+    keys: Array<{ collectionID: string; take: number }>,
+  ): Promise<Map<string, TeamCollection[]>> {
+    const childrenByKey = new Map<string, TeamCollection[]>();
+    if (keys.length === 0) return childrenByKey;
+
+    const collectionIDs = Array.from(new Set(keys.map((k) => k.collectionID)));
+    const rows = await this.prisma.teamCollection.findMany({
+      where: {
+        parentID: { in: collectionIDs },
+      },
+      orderBy: {
+        orderIndex: 'asc',
+      },
+    });
+
+    const grouped = new Map<string, TeamCollection[]>();
+    for (const row of rows) {
+      if (!row.parentID) continue;
+      let list = grouped.get(row.parentID);
+      if (!list) {
+        list = [];
+        grouped.set(row.parentID, list);
+      }
+      list.push(this.cast(row));
+    }
+
+    for (const { collectionID, take } of keys) {
+      const list = grouped.get(collectionID) ?? [];
+      childrenByKey.set(`${collectionID}:${take}`, list.slice(0, take));
+    }
+
+    return childrenByKey;
   }
 
   /**
